@@ -34,6 +34,9 @@ public final class BoardCamera: ObservableObject, @unchecked Sendable {
     /// Called on the camera queue with every frame's rows (possibly empty, so a
     /// stale verdict can reset when nothing is read).
     public var onRows: (([String]) -> Void)?
+    /// Called on the camera queue with every frame's text pieces and where they sit,
+    /// for judgments that need more than the words (a station sign's own name is its biggest text).
+    public var onBoxes: (([TrainBoardJudge.TextBox]) -> Void)?
 
     private let videoQueue = DispatchQueue(label: "trainboardkit.camera")
     private let output = AVCaptureVideoDataOutput()
@@ -46,6 +49,7 @@ public final class BoardCamera: ObservableObject, @unchecked Sendable {
     public init(recognitionLanguages: [String]) {
         handler = SampleHandler(languages: recognitionLanguages)
         handler.onBoxes = { [weak self] boxes in
+            self?.onBoxes?(boxes)
             let rows = TrainBoardJudge.rows(from: boxes)
             self?.onRows?(rows)
             DispatchQueue.main.async { self?.rows = rows }
