@@ -8,7 +8,8 @@ import Vision
 // Camera + on-device Vision OCR, ~2 fps. Starts on the back camera at 1x; the app
 // can zoom in on a far-off board (`setZoom`) or switch to the front camera (`flip`). Each frame's text is grouped into
 // board rows (top row first) and handed to `onRows` — the app judges them with
-// `TrainBoardJudge` and draws its own verdict. The OCR languages are the app's
+// `TrainBoardJudge` and draws its own verdict. A photo can stand in for the camera
+// (`show(photo:)`), read by the same OCR, to try a real board from a picture. The OCR languages are the app's
 // choice: KORA reads ["ko-KR", "en-US"], the Japan app ["ja-JP", "en-US"].
 
 // @unchecked Sendable: @Published state is only mutated on the main thread; the
@@ -25,6 +26,9 @@ public final class BoardCamera: ObservableObject, @unchecked Sendable {
     @Published public private(set) var zoom: CGFloat = 1
     /// How far this camera can zoom (capped: past ~8x a hand-held board is a blur).
     @Published public private(set) var maxZoom: CGFloat = 1
+    /// A photo standing in for the camera feed, so a real board can be tried from a
+    /// picture. Nil = live camera.
+    @Published public private(set) var photo: UIImage?
 
     public let session = AVCaptureSession()
     /// Called on the camera queue with every frame's rows (possibly empty, so a
@@ -34,6 +38,10 @@ public final class BoardCamera: ObservableObject, @unchecked Sendable {
     private let videoQueue = DispatchQueue(label: "trainboardkit.camera")
     private let output = AVCaptureVideoDataOutput()
     private let handler: SampleHandler
+    /// Whether the user refused the camera. `denied` hides it while a photo is shown.
+    private var cameraRefused = false
+    /// Read and written on `videoQueue`. A new number ends the previous photo's read loop.
+    private var photoRun = 0
 
     public init(recognitionLanguages: [String]) {
         handler = SampleHandler(languages: recognitionLanguages)
@@ -47,6 +55,8 @@ public final class BoardCamera: ObservableObject, @unchecked Sendable {
     @MainActor
     public func start() async {
         let granted = await AVCaptureDevice.requestAccess(for: .video)
+        cameraRefused = !granted
+        guard photo == nil else { return }
         guard granted else { denied = true; return }
         videoQueue.async { [weak self] in
             self?.setupSession()
@@ -54,9 +64,45 @@ public final class BoardCamera: ObservableObject, @unchecked Sendable {
     }
 
     public func stop() {
-        videoQueue.async { [session] in
-            if session.isRunning { session.stopRunning() }
+        videoQueue.async { [weak self] in
+            guard let self else { return }
+            self.photoRun += 1
+            if self.session.isRunning { self.session.stopRunning() }
         }
+    }
+
+    /// Reads this photo instead of the camera, at the same pace as live frames, so
+    /// the app's verdict code runs exactly as it does on the camera. Works without
+    /// camera permission.
+    @MainActor
+    public func show(photo: UIImage) {
+        self.photo = photo
+        denied = false
+        videoQueue.async { [weak self] in
+            guard let self else { return }
+            if self.session.isRunning { self.session.stopRunning() }
+            self.photoRun += 1
+            self.read(photo, run: self.photoRun)
+        }
+    }
+
+    /// Back to the live camera.
+    @MainActor
+    public func showCamera() {
+        photo = nil
+        denied = cameraRefused
+        videoQueue.async { [weak self] in
+            guard let self else { return }
+            self.photoRun += 1
+            if !self.cameraRefused { self.setupSession() }
+        }
+    }
+
+    /// Runs on `videoQueue`, again every half second until another photo or the camera takes over.
+    private func read(_ photo: UIImage, run: Int) {
+        guard run == photoRun, let image = photo.cgImage else { return }
+        handler.read(VNImageRequestHandler(cgImage: image, orientation: .init(photo.imageOrientation), options: [:]))
+        videoQueue.asyncAfter(deadline: .now() + 0.5) { [weak self] in self?.read(photo, run: run) }
     }
 
     /// Zooms the current camera, clamped to what it can do.
@@ -154,7 +200,12 @@ private final class SampleHandler: NSObject, AVCaptureVideoDataOutputSampleBuffe
         guard now.timeIntervalSince(lastRun) >= minInterval else { return }
         lastRun = now
         guard let pixelBuffer = CMSampleBufferGetImageBuffer(sampleBuffer) else { return }
+        // Held upright: the back sensor needs a quarter turn one way, the front sensor the other.
+        read(VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: position == .front ? .left : .right, options: [:]))
+    }
 
+    /// One image through OCR, whether a camera frame or a photo.
+    func read(_ handler: VNImageRequestHandler) {
         let request = VNRecognizeTextRequest { [weak self] req, _ in
             let results = req.results as? [VNRecognizedTextObservation] ?? []
             let boxes = results.compactMap { obs -> TrainBoardJudge.TextBox? in
@@ -167,10 +218,6 @@ private final class SampleHandler: NSObject, AVCaptureVideoDataOutputSampleBuffe
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = false
         request.recognitionLanguages = languages
-
-        // Held upright: the back sensor needs a quarter turn one way, the front sensor the other.
-        let handler = VNImageRequestHandler(cvPixelBuffer: pixelBuffer, orientation: position == .front ? .left : .right,
-                                            options: [:])
         try? handler.perform([request])
     }
 }
@@ -196,6 +243,22 @@ public struct BoardCameraPreview: UIViewRepresentable {
     public final class PreviewView: UIView {
         override public class var layerClass: AnyClass { AVCaptureVideoPreviewLayer.self }
         var videoPreviewLayer: AVCaptureVideoPreviewLayer { layer as! AVCaptureVideoPreviewLayer }
+    }
+}
+
+private extension CGImagePropertyOrientation {
+    init(_ o: UIImage.Orientation) {
+        switch o {
+        case .up: self = .up
+        case .down: self = .down
+        case .left: self = .left
+        case .right: self = .right
+        case .upMirrored: self = .upMirrored
+        case .downMirrored: self = .downMirrored
+        case .leftMirrored: self = .leftMirrored
+        case .rightMirrored: self = .rightMirrored
+        @unknown default: self = .up
+        }
     }
 }
 #endif
